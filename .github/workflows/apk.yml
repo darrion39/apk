@@ -1,4 +1,4 @@
-name: APatch x86_64 Release CI
+name: APatch x86_64 Release CI v2
 
 on:
   workflow_dispatch:
@@ -77,6 +77,86 @@ jobs:
                   raise SystemExit(f'Unexpected {key}: {m.group(1) if m else "missing"}; review toolchain pins')
           PY
 
+      # Both archives and SHA-256 pins match Magisk v31.1 Setup.kt.
+      # This step stages only the two native dependencies, not the Magisk app.
+      - name: Prepare official x86_64 native dependencies
+        working-directory: source/APATCH
+        env:
+          BUSYBOX_ARCHIVE: busybox-1.36.1.1.zip
+          BUSYBOX_SHA256: b4d0551feabaf314e53c79316c980e8f66432e9fb91a69dbbf10a93564b40951
+          BOOTCTL_ARCHIVE: bootctl-android-14.0.0_r1.zip
+          BOOTCTL_SHA256: 2cf515aeb17259e88393a1322671ebab1968925864bc04ae57dad54e53ccf15b
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/ci-logs/native-dependencies.log"
+          exec > >(tee -a "$LOG") 2>&1
+          trap 'echo "::error::Native dependency setup failed at line $LINENO"' ERR
+
+          CACHE="$(mktemp -d "$RUNNER_TEMP/apatch-native-deps.XXXXXX")"
+          export CACHE
+          trap 'rm -rf "$CACHE"' EXIT
+          BASE="https://github.com/topjohnwu/magisk-files/releases/download/files"
+          fetch_verified() {
+            local archive="$1" expected="$2"
+            curl --fail --silent --show-error --location               --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300               --output "$CACHE/$archive" "$BASE/$archive"
+            printf '%s  %s\n' "$expected" "$CACHE/$archive" | sha256sum --check --strict
+          }
+          fetch_verified "$BUSYBOX_ARCHIVE" "$BUSYBOX_SHA256"
+          fetch_verified "$BOOTCTL_ARCHIVE" "$BOOTCTL_SHA256"
+
+          # Read only the exact x86_64 members used by the upstream build.
+          # Validate ELF64, little endian, EM_X86_64 and executable object type
+          # before replacing any existing files; never use dummy or ARM binaries.
+          python3 - <<'PYTHON'
+          import hashlib
+          import os
+          import struct
+          import zipfile
+          from pathlib import Path
+
+          cache = Path(os.environ['CACHE'])
+          target = Path('app/libs/x86_64')
+          manifest = Path(os.environ['GITHUB_WORKSPACE']) / 'ci-logs/native-dependencies.txt'
+          items = (
+              (os.environ['BUSYBOX_ARCHIVE'], os.environ['BUSYBOX_SHA256'], 'libbusybox.so'),
+              (os.environ['BOOTCTL_ARCHIVE'], os.environ['BOOTCTL_SHA256'], 'libbootctl.so'),
+          )
+          staged = []
+          records = ['Dependency provenance: Magisk v31.1 app/build-logic/src/main/java/Setup.kt']
+          for archive, expected, filename in items:
+              entry = f'x86_64/{filename}'
+              archive_path = cache / archive
+              if hashlib.sha256(archive_path.read_bytes()).hexdigest() != expected:
+                  raise SystemExit(f'SHA-256 mismatch: {archive}')
+              with zipfile.ZipFile(archive_path) as z:
+                  matches = [i for i in z.infolist() if i.filename == entry]
+                  if len(matches) != 1 or matches[0].is_dir() or matches[0].file_size > 32*1024*1024:
+                      raise SystemExit(f'Expected exactly one valid member: {archive}:{entry}')
+                  blob = z.read(matches[0])
+              if (len(blob) < 64 or blob[:7] != b'\x7fELF\x02\x01\x01'
+                  or struct.unpack_from('<H', blob, 18)[0] != 62
+                  or struct.unpack_from('<H', blob, 16)[0] not in (2, 3)):
+                  raise SystemExit(f'Invalid x86_64 ELF executable: {archive}:{entry}')
+              staged.append((filename, blob))
+              records.append(f'{archive}: SHA256={expected}')
+              records.append(f'{entry}: SHA256={hashlib.sha256(blob).hexdigest()} size={len(blob)}')
+              print(f'PASS {archive}:{entry} (ELF64 x86_64; {len(blob)} bytes)')
+          target.mkdir(parents=True, exist_ok=True)
+          for filename, blob in staged:
+              output = target / filename
+              if output.is_symlink():
+                  raise SystemExit(f'Refusing symlink destination: {output}')
+              output.write_bytes(blob)
+              output.chmod(0o644)
+          manifest.write_text('\n'.join(records) + '\n')
+          PYTHON
+
+          for f in app/libs/x86_64/libbusybox.so app/libs/x86_64/libbootctl.so; do
+            test -s "$f"
+            file "$f"
+            readelf -h "$f"
+          done
+
       - name: Setup JDK 21
         uses: actions/setup-java@v5
         with:
@@ -152,6 +232,8 @@ jobs:
         working-directory: source/APATCH
         run: |
           set -euo pipefail
+          exec > >(tee -a "$GITHUB_WORKSPACE/ci-logs/apk-configure.log") 2>&1
+          trap 'echo "::error::APK configuration failed at line $LINENO"' ERR
           python3 - <<'PY'
           from pathlib import Path
           p = Path('app/build.gradle.kts')
@@ -173,7 +255,7 @@ jobs:
           s = re.sub(r'^set\(CHERISH_POLLY_FLAGS .*\)\s*$', 'set(CHERISH_POLLY_FLAGS "")', s, flags=re.M)
           p.write_text(s)
           PY
-          # These checked-in native tools must not be substituted with dummy files.
+          # Recheck the upstream native tools staged by Prepare official x86_64 native dependencies.
           for f in app/libs/x86_64/libbusybox.so app/libs/x86_64/libbootctl.so; do
             test -s "$f" || { echo "::error::Missing required source binary: $f"; exit 1; }
             file "$f"
@@ -186,7 +268,7 @@ jobs:
         working-directory: source/APATCH
         run: |
           set -euo pipefail
-          ./gradlew --version
+          ./gradlew --version 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/gradle-version.log"
           ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache \
             --stacktrace --warning-mode all --console=plain --max-workers=2 \
             '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
@@ -233,7 +315,7 @@ jobs:
       - name: Validate APK contents and x86_64 ELF headers
         run: |
           set -euo pipefail
-          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/ci-logs/apk-validation.txt"
+          python3 - <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/apk-validation.txt"
           import os, struct, zipfile
           with zipfile.ZipFile(os.environ['APK_FILE']) as z:
               names = set(z.namelist())
@@ -267,6 +349,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/ci-logs/source-commit.txt" .
           cp "$GITHUB_WORKSPACE/ci-logs/apk-validation.txt" .
           cp "$GITHUB_WORKSPACE/ci-logs/apk-signature.txt" .
+          cp "$GITHUB_WORKSPACE/ci-logs/native-dependencies.txt" .
 
       - name: Upload validated Release APK
         id: apk
@@ -287,7 +370,8 @@ jobs:
             echo "- [Download APK artifact]($ARTIFACT_URL)"
             echo "- Signing: $SIGN_MODE"
             echo '- Native ABI, ELF headers, APK alignment, signature and archive checks passed.'
-            echo '- Runtime/device compatibility has not been tested.'
+            echo '- BusyBox and bootctl are checksum-pinned to Magisk v31.1 dependencies.'
+            echo '- Bootctl prebuilt is documented for Android API 31+; runtime/device compatibility is not tested.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload diagnostic logs (including on failure)
