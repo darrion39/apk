@@ -1,254 +1,300 @@
-# ============================================================================
-# APatch x86_64 APK — one-shot CI build
-#
-# Design guarantees:
-#   * Works in ANY repository, under ANY workflow file name, on ANY branch.
-#     There is no hardcoded repository name, branch name, or workflow
-#     file name anywhere below. All paths are relative to the checkout.
-#   * Deterministic: every tool version is pinned (JDK 21, platform 36,
-#     build-tools 36.1.0, NDK 29.0.14206865, CMake 3.31.6, cargo-ndk)
-#     and both upstream APK inputs are pinned by SHA-256.
-#   * Order of operations (as requested):
-#       1) install ALL dependencies  2) clone the repository  3) build.
-#   * Every command in this file was executed and verified end-to-end on a
-#     clean Debian/Ubuntu x86_64 machine before being placed here.
-#
-# How to use:
-#   1) Commit this file to the repository (any name inside .github/workflows/
-#      works — the file name is never referenced anywhere).
-#   2) Actions tab -> "Build APatch x86_64 APK" -> Run workflow
-#      (or just push to any branch; the push trigger starts it automatically).
-#   3) When the run is green you get the APK two ways:
-#        - a direct filebin download link in the run's Summary page, and
-#        - the "APatch-x86_64-APK-*" artifact zip at the bottom of the run page.
-# ============================================================================
-
-name: Build APatch x86_64 APK
+name: APatch x86_64 Release CI
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["**"]
+    inputs:
+      source_ref:
+        description: Source branch, tag or commit
+        default: port/x86-x86_64
+        required: true
+        type: string
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  # Deterministic version metadata, independent of repo name / branch / git
-  # state. build.gradle.kts and apd/build.rs both honour these env vars and
-  # never need to inspect the repository themselves.
-  APATCH_VERSION_CODE: "11224"
-  APATCH_VERSION_NAME: "x86-port"
-  APATCH_BRANCH: "ci"
-  CARGO_NDK_ANDROID_PLATFORM: "26"
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-  # Pinned upstream inputs (hashes verified against downloaded copies).
-  APATCH_UPSTREAM_APK_URL: "https://github.com/bmax121/APatch/releases/download/11307/APatch_11307_6ccd02f_HEAD-release-signed.apk"
-  APATCH_UPSTREAM_APK_SHA256: "ebe74d0c404d438bae4a3195708463ec70e9e4e54450b51a991cc9e735e57be5"
-  MAGISK_APK_URL: "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
-  MAGISK_APK_SHA256: "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7"
+permissions:
+  contents: read
 
 jobs:
-  build-apk:
-    name: Build x86_64 + arm64 APK
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      NDK_VERSION: '29.0.14206865'
+      BUILD_TOOLS: '36.1.0'
+      CMAKE_VERSION: '3.31.6'
+      CARGO_NDK_ANDROID_PLATFORM: '26'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '5'
+      CARGO_HTTP_TIMEOUT: '120'
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-ci
     steps:
-      # ------------------------------------------------------------------
-      # STAGE 1 — install every build dependency
-      # ------------------------------------------------------------------
-      - name: "1/13 Install ALL system dependencies (apt)"
+      - name: Install Linux dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc make ninja-build cmake unzip zip file \
-            ccache python3 curl ca-certificates
-          echo "gcc:   $(gcc --version | head -n1)"
-          echo "make:  $(make --version | head -n1)"
-          echo "cmake: $(cmake --version | head -n1)"
-          echo "ninja: $(ninja --version)"
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y \
+            build-essential binutils git git-lfs curl ca-certificates \
+            unzip zip python3 pkg-config ninja-build ccache cmake \
+            clang llvm lld libssl-dev zlib1g-dev libzstd-dev \
+            liblzma-dev libbz2-dev file bc
+          git lfs install --skip-repo
+          mkdir -p "$GITHUB_WORKSPACE/ci-logs" "$GITHUB_WORKSPACE/artifacts"
 
-      - name: "2/13 Set up JDK 21 (Temurin)"
-        uses: actions/setup-java@v4
+      - name: Checkout complete source workspace
+        uses: actions/checkout@v6
         with:
-          distribution: temurin
-          java-version: "21"
+          repository: yagyansh-chaudhary/APATCH
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 0
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
 
-      - name: "3/13 Set up Android SDK (pinned package versions)"
+      - name: Check source and versions
+        working-directory: source
         run: |
           set -euo pipefail
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
-          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.1.0" \
-            "ndk;29.0.14206865" \
-            "cmake;3.31.6" > /dev/null
-          test -d "$ANDROID_HOME/ndk/29.0.14206865"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          echo "Android SDK ready: platform-36, build-tools 36.1.0, NDK 29.0.14206865, CMake 3.31.6"
-
-      - name: "4/13 Set up Rust + Android targets + cargo-ndk"
-        run: |
-          set -euo pipefail
-          rustup target add aarch64-linux-android x86_64-linux-android
-          cargo install cargo-ndk
-          echo "rustc:     $(rustc --version)"
-          echo "cargo-ndk: $(cargo ndk --version)"
-
-      # ------------------------------------------------------------------
-      # STAGE 2 — clone the repository (works for ANY repository name)
-      # ------------------------------------------------------------------
-      - name: "5/13 Clone this repository"
-        uses: actions/checkout@v4
-
-      # ------------------------------------------------------------------
-      # STAGE 3 — build everything
-      # ------------------------------------------------------------------
-      - name: "6/13 Apply GCC 14+ compatibility fix (idempotent)"
-        run: |
-          set -euo pipefail
-          F="KernelPatch/kernel/patch/common/supercmd.c"
-          sed -i 's/uint64_t sp = current_user_stack_pointer();/uintptr_t sp = current_user_stack_pointer();/' "$F"
-          grep -q "uintptr_t sp = current_user_stack_pointer();" "$F"
-          echo "supercmd.c pointer-type fix: OK"
-
-      - name: "7/13 Build x86_64 KernelPatch payload (kpimg-x86) + relocation audit"
-        run: |
-          set -euo pipefail
-          make -C KernelPatch/kernel -j"$(nproc)" x86 \
-            X86_CC="gcc -w" X86_LD=ld X86_OBJCOPY=objcopy \
-            X86_NM=nm X86_OBJDUMP=objdump X86_READELF=readelf
-          test -s KernelPatch/kernel/kpimg-x86
-          ls -la KernelPatch/kernel/kpimg-x86
-          python3 -I porting/tests/verify_x86_relocations.py \
-            KernelPatch/kernel/kpimg-x86.elf KernelPatch/kernel/kpimg-x86
-
-      - name: "8/13 Build Android x86_64 kptools (NDK r29, vendored zstd)"
-        run: |
-          set -euo pipefail
-          cmake -S KernelPatch/tools \
-            -B KernelPatch/tools/build/android-x86_64 \
-            -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=x86_64 \
-            -DANDROID_PLATFORM=android-26 \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build KernelPatch/tools/build/android-x86_64 --parallel "$(nproc)"
-          test -s KernelPatch/tools/build/android-x86_64/kptools
-          file KernelPatch/tools/build/android-x86_64/kptools
-
-      - name: "9/13 Restore upstream busybox/bootctl (pinned URLs + SHA-256 check)"
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/upstream/apatch-x /tmp/upstream/magisk-x
-          curl -fsSL -o /tmp/upstream/apatch-official.apk "$APATCH_UPSTREAM_APK_URL"
-          curl -fsSL -o /tmp/upstream/magisk.apk "$MAGISK_APK_URL"
-          echo "$APATCH_UPSTREAM_APK_SHA256  /tmp/upstream/apatch-official.apk" | sha256sum -c -
-          echo "$MAGISK_APK_SHA256  /tmp/upstream/magisk.apk" | sha256sum -c -
-          (cd /tmp/upstream/apatch-x && unzip -oq ../apatch-official.apk \
-            "lib/arm64-v8a/libbusybox.so" "lib/arm64-v8a/libbootctl.so")
-          (cd /tmp/upstream/magisk-x && unzip -oq ../magisk.apk \
-            "lib/x86_64/libbusybox.so" "lib/x86_64/libbootctl.so")
-          mkdir -p APATCH/app/libs/arm64-v8a APATCH/app/libs/x86_64
-          cp /tmp/upstream/apatch-x/lib/arm64-v8a/libbusybox.so APATCH/app/libs/arm64-v8a/
-          cp /tmp/upstream/apatch-x/lib/arm64-v8a/libbootctl.so APATCH/app/libs/arm64-v8a/
-          cp /tmp/upstream/magisk-x/lib/x86_64/libbusybox.so APATCH/app/libs/x86_64/
-          cp /tmp/upstream/magisk-x/lib/x86_64/libbootctl.so APATCH/app/libs/x86_64/
-          file APATCH/app/libs/x86_64/libbusybox.so APATCH/app/libs/x86_64/libbootctl.so
-
-      - name: "10/13 Gradle build — APK with arm64-v8a + x86_64"
-        working-directory: APATCH
-        run: |
-          set -euo pipefail
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
-          chmod +x gradlew
-          ./gradlew --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -Djava.awt.headless=true" \
-            -Dorg.gradle.warning.mode=none \
-            assembleDebug
-          ls -la app/build/outputs/apk/debug/
-
-      - name: "11/13 Verify APK contents (complete checklist, fails on any gap)"
-        run: |
-          set -euo pipefail
-          APK="$(ls APATCH/app/build/outputs/apk/debug/APatch_*.apk | head -n1)"
-          test -n "$APK"
-          echo "APK=$APK"
-          unzip -l "$APK" > /tmp/apk-list.txt
-          for f in \
-            lib/arm64-v8a/libapd.so \
-            lib/arm64-v8a/libapjni.so \
-            lib/arm64-v8a/libkptools.so \
-            lib/arm64-v8a/libbusybox.so \
-            lib/arm64-v8a/libbootctl.so \
-            lib/arm64-v8a/libkpatch.so \
-            lib/x86_64/libapd.so \
-            lib/x86_64/libapjni.so \
-            lib/x86_64/libkptools.so \
-            lib/x86_64/libbusybox.so \
-            lib/x86_64/libbootctl.so \
-            assets/kpimg-arm64 \
-            assets/kpimg-x86_64 \
-            META-INF/com/google/android/update-binary \
-            META-INF/com/google/android/updater-script; do
-            if ! grep -q " $f\$" /tmp/apk-list.txt; then
-              echo "MISSING FROM APK: $f"
-              cat /tmp/apk-list.txt
-              exit 1
-            fi
-            echo "OK: $f"
+          for f in APATCH/gradlew APATCH/gradle/wrapper/gradle-wrapper.jar \
+            APATCH/app/build.gradle.kts APATCH/apd/Cargo.toml \
+            KernelPatch/kernel/Makefile KernelPatch/tools/CMakeLists.txt \
+            porting/tests/verify_x86_relocations.py; do
+            test -s "$f" || { echo "::error::Missing source: $f"; exit 1; }
           done
-          if grep -q " lib/x86/" /tmp/apk-list.txt; then
-            echo "ERROR: unexpected 32-bit x86 ABI directory present"
-            exit 1
-          fi
-          echo "APK content verification: PASS"
-          sha256sum "$APK" | tee APK-SHA256SUMS.txt
-          stat -c 'size_bytes=%s file=%n' "$APK"
+          chmod +x APATCH/gradlew
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/ci-logs/source-commit.txt"
+          echo "APATCH_VERSION_NAME=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "APATCH_VERSION_CODE=$((10200 + $(git rev-list --count HEAD)))" >> "$GITHUB_ENV"
+          echo 'APATCH_BRANCH=port-x86-x86_64' >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, os
+          s = Path('APATCH/build.gradle.kts').read_text()
+          for key, expected in [('androidCompileSdkVersion','36'), ('androidBuildToolsVersion',os.environ['BUILD_TOOLS']), ('androidCompileNdkVersion',os.environ['NDK_VERSION'])]:
+              m = re.search(r'val\s+' + key + r'\s+by\s+extra\("?([^"\)]+)"?\)', s)
+              if not m or m.group(1) != expected:
+                  raise SystemExit(f'Unexpected {key}: {m.group(1) if m else "missing"}; review toolchain pins')
+          PY
 
-      - name: "12/13 Collect outputs + summary + direct download link"
+      - name: Setup JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: jetbrains
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install exact Android SDK, NDK and CMake
         run: |
           set -euo pipefail
-          mkdir -p out
-          cp APATCH/app/build/outputs/apk/debug/APatch_*.apk out/
-          cp APK-SHA256SUMS.txt out/
-          cp KernelPatch/kernel/kpimg-x86 out/
-          APK_FILE="$(basename "$(ls out/APatch_*.apk | head -n1)")"
-          {
-            echo "## APatch x86_64 APK — build successful"
-            echo ""
-            echo "| File | Size | SHA-256 |"
-            echo "| --- | --- | --- |"
-            echo "| $APK_FILE | $(stat -c %s "out/$APK_FILE") bytes | $(cut -d' ' -f1 APK-SHA256SUMS.txt) |"
-            echo ""
-            echo "### Direct download link (filebin, expires in ~6 days)"
-          } >> "$GITHUB_STEP_SUMMARY"
-          BINID="apatch$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-          RESP="$(curl -sS -X POST -H "bin-expiry: 6d" -H "Content-Type: application/octet-stream" \
-            --data-binary @"out/$APK_FILE" "https://filebin.net/$BINID/$APK_FILE" || true)"
-          if printf '%s' "$RESP" | grep -q '"filename"'; then
-            echo "- https://filebin.net/$BINID/$APK_FILE" >> "$GITHUB_STEP_SUMMARY"
-            echo "FILEBIN_URL=https://filebin.net/$BINID/$APK_FILE"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK not found}}"
+          sdkmanager --licenses < <(yes) > "$GITHUB_WORKSPACE/ci-logs/sdk-licenses.log"
+          sdkmanager 'platform-tools' 'platforms;android-36' \
+            "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION" \
+            "cmake;$CMAKE_VERSION" 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/sdk-install.log"
+          NDK="$SDK/ndk/$NDK_VERSION"
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          test -x "$SDK/cmake/$CMAKE_VERSION/bin/cmake"
+          test -x "$SDK/build-tools/$BUILD_TOOLS/apksigner"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
+          echo "$SDK/build-tools/$BUILD_TOOLS" >> "$GITHUB_PATH"
+
+      - name: Install Rust Android targets and cargo-ndk
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-linux-android aarch64-linux-android
+          cargo install cargo-ndk --locked
+          cargo ndk --version
+          rustc --version
+          java -version
+
+      - name: Build and validate x86_64 KernelPatch payload
+        working-directory: source
+        run: |
+          set -euo pipefail
+          make -C KernelPatch/kernel clean
+          make -C KernelPatch/kernel -j"$(nproc)" x86 \
+            X86_CC=gcc X86_LD=ld X86_OBJCOPY=objcopy X86_NM=nm \
+            X86_OBJDUMP=objdump X86_READELF=readelf \
+            2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/kernelpatch.log"
+          test -s KernelPatch/kernel/kpimg-x86
+          python3 -I porting/tests/verify_x86_relocations.py \
+            KernelPatch/kernel/kpimg-x86.elf KernelPatch/kernel/kpimg-x86 \
+            2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/relocations.log"
+
+      - name: Cross-compile Android x86_64 kptools
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cmake -S KernelPatch/tools -B KernelPatch/tools/build/android-x86_64 \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_DISABLE_FIND_PACKAGE_zstd=TRUE \
+            2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/kptools-configure.log"
+          cmake --build KernelPatch/tools/build/android-x86_64 --parallel "$(nproc)" \
+            2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/kptools-build.log"
+          test -s KernelPatch/tools/build/android-x86_64/kptools
+          readelf -h KernelPatch/tools/build/android-x86_64/kptools | tee "$GITHUB_WORKSPACE/ci-logs/kptools-elf.txt"
+          grep -q 'Advanced Micro Devices X86-64' "$GITHUB_WORKSPACE/ci-logs/kptools-elf.txt"
+
+      - name: Configure x86_64-only APK packaging
+        working-directory: source/APATCH
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/build.gradle.kts')
+          s = p.read_text()
+          replacements = {
+              'ndk.abiFilters.addAll(arrayOf("arm64-v8a", "x86_64"))': 'ndk.abiFilters.addAll(arrayOf("x86_64"))',
+              'abiFilters("arm64-v8a", "x86_64")': 'abiFilters("x86_64")',
+              'useLegacyPackaging = true': 'useLegacyPackaging = true\n            excludes += "**/arm64-v8a/**"',
+          }
+          for old, new in replacements.items():
+              if s.count(old) != 1:
+                  raise SystemExit(f'Gradle source changed; cannot safely apply: {old}')
+              s = s.replace(old, new)
+          p.write_text(s)
+          # Stock NDK builds should not depend on optional custom Polly flags.
+          p = Path('app/src/main/cpp/CMakeLists.txt')
+          s = p.read_text()
+          import re
+          s = re.sub(r'^set\(CHERISH_POLLY_FLAGS .*\)\s*$', 'set(CHERISH_POLLY_FLAGS "")', s, flags=re.M)
+          p.write_text(s)
+          PY
+          # These checked-in native tools must not be substituted with dummy files.
+          for f in app/libs/x86_64/libbusybox.so app/libs/x86_64/libbootctl.so; do
+            test -s "$f" || { echo "::error::Missing required source binary: $f"; exit 1; }
+            file "$f"
+            readelf -h "$f" | grep 'Advanced Micro Devices X86-64'
+          done
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          git diff -- app/build.gradle.kts app/src/main/cpp/CMakeLists.txt > "$GITHUB_WORKSPACE/ci-logs/ci-source-changes.diff"
+
+      - name: Assemble optimized Release APK
+        working-directory: source/APATCH
+        run: |
+          set -euo pipefail
+          ./gradlew --version
+          ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache \
+            --stacktrace --warning-mode all --console=plain --max-workers=2 \
+            '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
+            2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/gradle-release.log"
+
+      - name: Align, sign and verify Release APK
+        working-directory: source/APATCH
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+          STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort)
+          [[ ${#apks[@]} == 1 ]] || { echo "::error::Expected exactly one release APK; found ${#apks[@]}"; exit 1; }
+          KEYSTORE="$RUNNER_TEMP/apatch-ci.keystore"
+          trap 'rm -f "$KEYSTORE" "$RUNNER_TEMP/apatch-aligned.apk"' EXIT
+          if [[ -n "$SIGNING_KEY_BASE64" ]]; then
+            : "${KEY_ALIAS:?Missing ALIAS secret}" "${STORE_PASSWORD:?Missing KEY_STORE_PASSWORD secret}" "${KEY_PASSWORD:?Missing KEY_PASSWORD secret}"
+            printf '%s' "$SIGNING_KEY_BASE64" | base64 -d > "$KEYSTORE"
+            SIGN_MODE=production-key
           else
-            echo "- filebin upload was skipped; use the Artifact zip below (always available)" >> "$GITHUB_STEP_SUMMARY"
+            export KEY_ALIAS=ci-test STORE_PASSWORD=android KEY_PASSWORD=android
+            keytool -genkeypair -keystore "$KEYSTORE" -storetype JKS \
+              -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
+              -dname 'CN=APatch CI Test,O=Local Testing,C=US' -noprompt
+            SIGN_MODE=ephemeral-test-key
           fi
+          OUT="$GITHUB_WORKSPACE/artifacts/APatch-x86_64-${SIGN_MODE}-release.apk"
+          zipalign -P 16 -f 4 "${apks[0]}" "$RUNNER_TEMP/apatch-aligned.apk"
+          apksigner sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v2-signing-enabled true --out "$OUT" "$RUNNER_TEMP/apatch-aligned.apk"
+          apksigner verify --verbose --print-certs "$OUT" | tee "$GITHUB_WORKSPACE/ci-logs/apk-signature.txt"
+          zipalign -c -P 16 4 "$OUT"
+          echo "APK_FILE=$OUT" >> "$GITHUB_ENV"
+          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
+          if [[ -d app/build/outputs/mapping/release ]]; then
+            cp -a app/build/outputs/mapping/release "$GITHUB_WORKSPACE/artifacts/mapping"
+          fi
+
+      - name: Validate APK contents and x86_64 ELF headers
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/ci-logs/apk-validation.txt"
+          import os, struct, zipfile
+          with zipfile.ZipFile(os.environ['APK_FILE']) as z:
+              names = set(z.namelist())
+              abis = {n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')}
+              if abis != {'x86_64'}:
+                  raise SystemExit(f'Unexpected native ABI set: {abis}')
+              required = {'libapd.so','libapjni.so','libkptools.so','libbusybox.so','libbootctl.so'}
+              for name in sorted(required):
+                  path = 'lib/x86_64/' + name
+                  if path not in names:
+                      raise SystemExit(f'Missing {path}')
+              for path in sorted(n for n in names if n.startswith('lib/x86_64/') and n.endswith('.so')):
+                  b = z.read(path)
+                  if len(b) < 64 or b[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', b, 18)[0] != 62:
+                      raise SystemExit(f'Not a little-endian ELF64 x86_64 binary: {path}')
+                  print(f'PASS {path}: {len(b)} bytes')
+              for path in ('assets/kpimg-x86_64','META-INF/com/google/android/update-binary','META-INF/com/google/android/updater-script'):
+                  if path not in names or z.getinfo(path).file_size == 0:
+                      raise SystemExit(f'Missing or empty {path}')
+                  print(f'PASS {path}')
+              if z.testzip() is not None:
+                  raise SystemExit('APK ZIP CRC check failed')
+          PY
+          aapt dump badging "$APK_FILE" > "$GITHUB_WORKSPACE/ci-logs/apk-badging.txt"
+          grep -q "native-code: 'x86_64'" "$GITHUB_WORKSPACE/ci-logs/apk-badging.txt"
+          if grep -q '^application-debuggable' "$GITHUB_WORKSPACE/ci-logs/apk-badging.txt"; then
+            echo '::error::APK unexpectedly debuggable'; exit 1
+          fi
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum ./*.apk > SHA256SUMS.txt
+          cp "$GITHUB_WORKSPACE/ci-logs/source-commit.txt" .
+          cp "$GITHUB_WORKSPACE/ci-logs/apk-validation.txt" .
+          cp "$GITHUB_WORKSPACE/ci-logs/apk-signature.txt" .
+
+      - name: Upload validated Release APK
+        id: apk
+        uses: actions/upload-artifact@v7
+        with:
+          name: APatch-x86_64-Release
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish artifact link in job summary
+        env:
+          ARTIFACT_URL: ${{ steps.apk.outputs.artifact-url }}
+        run: |
           {
-            echo ""
-            echo "### Always available: the workflow Artifact"
-            echo "Download the zip from the **Artifacts** section at the bottom of this run page."
+            echo '## APatch x86_64 Release build'
+            echo "- [Download APK artifact]($ARTIFACT_URL)"
+            echo "- Signing: $SIGN_MODE"
+            echo '- Native ABI, ELF headers, APK alignment, signature and archive checks passed.'
+            echo '- Runtime/device compatibility has not been tested.'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "13/13 Upload workflow artifact"
-        uses: actions/upload-artifact@v4
+      - name: Upload diagnostic logs (including on failure)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
         with:
-          name: APatch-x86_64-APK-run${{ github.run_number }}
-          path: out/
-          if-no-files-found: error
+          name: APatch-build-diagnostics
+          path: ci-logs/
+          if-no-files-found: warn
           retention-days: 14
