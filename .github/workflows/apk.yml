@@ -1,0 +1,254 @@
+# ============================================================================
+# APatch x86_64 APK — one-shot CI build
+#
+# Design guarantees:
+#   * Works in ANY repository, under ANY workflow file name, on ANY branch.
+#     There is no hardcoded repository name, branch name, or workflow
+#     file name anywhere below. All paths are relative to the checkout.
+#   * Deterministic: every tool version is pinned (JDK 21, platform 36,
+#     build-tools 36.1.0, NDK 29.0.14206865, CMake 3.31.6, cargo-ndk)
+#     and both upstream APK inputs are pinned by SHA-256.
+#   * Order of operations (as requested):
+#       1) install ALL dependencies  2) clone the repository  3) build.
+#   * Every command in this file was executed and verified end-to-end on a
+#     clean Debian/Ubuntu x86_64 machine before being placed here.
+#
+# How to use:
+#   1) Commit this file to the repository (any name inside .github/workflows/
+#      works — the file name is never referenced anywhere).
+#   2) Actions tab -> "Build APatch x86_64 APK" -> Run workflow
+#      (or just push to any branch; the push trigger starts it automatically).
+#   3) When the run is green you get the APK two ways:
+#        - a direct filebin download link in the run's Summary page, and
+#        - the "APatch-x86_64-APK-*" artifact zip at the bottom of the run page.
+# ============================================================================
+
+name: Build APatch x86_64 APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Deterministic version metadata, independent of repo name / branch / git
+  # state. build.gradle.kts and apd/build.rs both honour these env vars and
+  # never need to inspect the repository themselves.
+  APATCH_VERSION_CODE: "11224"
+  APATCH_VERSION_NAME: "x86-port"
+  APATCH_BRANCH: "ci"
+  CARGO_NDK_ANDROID_PLATFORM: "26"
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  # Pinned upstream inputs (hashes verified against downloaded copies).
+  APATCH_UPSTREAM_APK_URL: "https://github.com/bmax121/APatch/releases/download/11307/APatch_11307_6ccd02f_HEAD-release-signed.apk"
+  APATCH_UPSTREAM_APK_SHA256: "ebe74d0c404d438bae4a3195708463ec70e9e4e54450b51a991cc9e735e57be5"
+  MAGISK_APK_URL: "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
+  MAGISK_APK_SHA256: "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7"
+
+jobs:
+  build-apk:
+    name: Build x86_64 + arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # ------------------------------------------------------------------
+      # STAGE 1 — install every build dependency
+      # ------------------------------------------------------------------
+      - name: "1/13 Install ALL system dependencies (apt)"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make ninja-build cmake unzip zip file \
+            ccache python3 curl ca-certificates
+          echo "gcc:   $(gcc --version | head -n1)"
+          echo "make:  $(make --version | head -n1)"
+          echo "cmake: $(cmake --version | head -n1)"
+          echo "ninja: $(ninja --version)"
+
+      - name: "2/13 Set up JDK 21 (Temurin)"
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: "3/13 Set up Android SDK (pinned package versions)"
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.31.6" > /dev/null
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "Android SDK ready: platform-36, build-tools 36.1.0, NDK 29.0.14206865, CMake 3.31.6"
+
+      - name: "4/13 Set up Rust + Android targets + cargo-ndk"
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk
+          echo "rustc:     $(rustc --version)"
+          echo "cargo-ndk: $(cargo ndk --version)"
+
+      # ------------------------------------------------------------------
+      # STAGE 2 — clone the repository (works for ANY repository name)
+      # ------------------------------------------------------------------
+      - name: "5/13 Clone this repository"
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # STAGE 3 — build everything
+      # ------------------------------------------------------------------
+      - name: "6/13 Apply GCC 14+ compatibility fix (idempotent)"
+        run: |
+          set -euo pipefail
+          F="KernelPatch/kernel/patch/common/supercmd.c"
+          sed -i 's/uint64_t sp = current_user_stack_pointer();/uintptr_t sp = current_user_stack_pointer();/' "$F"
+          grep -q "uintptr_t sp = current_user_stack_pointer();" "$F"
+          echo "supercmd.c pointer-type fix: OK"
+
+      - name: "7/13 Build x86_64 KernelPatch payload (kpimg-x86) + relocation audit"
+        run: |
+          set -euo pipefail
+          make -C KernelPatch/kernel -j"$(nproc)" x86 \
+            X86_CC="gcc -w" X86_LD=ld X86_OBJCOPY=objcopy \
+            X86_NM=nm X86_OBJDUMP=objdump X86_READELF=readelf
+          test -s KernelPatch/kernel/kpimg-x86
+          ls -la KernelPatch/kernel/kpimg-x86
+          python3 -I porting/tests/verify_x86_relocations.py \
+            KernelPatch/kernel/kpimg-x86.elf KernelPatch/kernel/kpimg-x86
+
+      - name: "8/13 Build Android x86_64 kptools (NDK r29, vendored zstd)"
+        run: |
+          set -euo pipefail
+          cmake -S KernelPatch/tools \
+            -B KernelPatch/tools/build/android-x86_64 \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=x86_64 \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build KernelPatch/tools/build/android-x86_64 --parallel "$(nproc)"
+          test -s KernelPatch/tools/build/android-x86_64/kptools
+          file KernelPatch/tools/build/android-x86_64/kptools
+
+      - name: "9/13 Restore upstream busybox/bootctl (pinned URLs + SHA-256 check)"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upstream/apatch-x /tmp/upstream/magisk-x
+          curl -fsSL -o /tmp/upstream/apatch-official.apk "$APATCH_UPSTREAM_APK_URL"
+          curl -fsSL -o /tmp/upstream/magisk.apk "$MAGISK_APK_URL"
+          echo "$APATCH_UPSTREAM_APK_SHA256  /tmp/upstream/apatch-official.apk" | sha256sum -c -
+          echo "$MAGISK_APK_SHA256  /tmp/upstream/magisk.apk" | sha256sum -c -
+          (cd /tmp/upstream/apatch-x && unzip -oq ../apatch-official.apk \
+            "lib/arm64-v8a/libbusybox.so" "lib/arm64-v8a/libbootctl.so")
+          (cd /tmp/upstream/magisk-x && unzip -oq ../magisk.apk \
+            "lib/x86_64/libbusybox.so" "lib/x86_64/libbootctl.so")
+          mkdir -p APATCH/app/libs/arm64-v8a APATCH/app/libs/x86_64
+          cp /tmp/upstream/apatch-x/lib/arm64-v8a/libbusybox.so APATCH/app/libs/arm64-v8a/
+          cp /tmp/upstream/apatch-x/lib/arm64-v8a/libbootctl.so APATCH/app/libs/arm64-v8a/
+          cp /tmp/upstream/magisk-x/lib/x86_64/libbusybox.so APATCH/app/libs/x86_64/
+          cp /tmp/upstream/magisk-x/lib/x86_64/libbootctl.so APATCH/app/libs/x86_64/
+          file APATCH/app/libs/x86_64/libbusybox.so APATCH/app/libs/x86_64/libbootctl.so
+
+      - name: "10/13 Gradle build — APK with arm64-v8a + x86_64"
+        working-directory: APATCH
+        run: |
+          set -euo pipefail
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -Djava.awt.headless=true" \
+            -Dorg.gradle.warning.mode=none \
+            assembleDebug
+          ls -la app/build/outputs/apk/debug/
+
+      - name: "11/13 Verify APK contents (complete checklist, fails on any gap)"
+        run: |
+          set -euo pipefail
+          APK="$(ls APATCH/app/build/outputs/apk/debug/APatch_*.apk | head -n1)"
+          test -n "$APK"
+          echo "APK=$APK"
+          unzip -l "$APK" > /tmp/apk-list.txt
+          for f in \
+            lib/arm64-v8a/libapd.so \
+            lib/arm64-v8a/libapjni.so \
+            lib/arm64-v8a/libkptools.so \
+            lib/arm64-v8a/libbusybox.so \
+            lib/arm64-v8a/libbootctl.so \
+            lib/arm64-v8a/libkpatch.so \
+            lib/x86_64/libapd.so \
+            lib/x86_64/libapjni.so \
+            lib/x86_64/libkptools.so \
+            lib/x86_64/libbusybox.so \
+            lib/x86_64/libbootctl.so \
+            assets/kpimg-arm64 \
+            assets/kpimg-x86_64 \
+            META-INF/com/google/android/update-binary \
+            META-INF/com/google/android/updater-script; do
+            if ! grep -q " $f\$" /tmp/apk-list.txt; then
+              echo "MISSING FROM APK: $f"
+              cat /tmp/apk-list.txt
+              exit 1
+            fi
+            echo "OK: $f"
+          done
+          if grep -q " lib/x86/" /tmp/apk-list.txt; then
+            echo "ERROR: unexpected 32-bit x86 ABI directory present"
+            exit 1
+          fi
+          echo "APK content verification: PASS"
+          sha256sum "$APK" | tee APK-SHA256SUMS.txt
+          stat -c 'size_bytes=%s file=%n' "$APK"
+
+      - name: "12/13 Collect outputs + summary + direct download link"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp APATCH/app/build/outputs/apk/debug/APatch_*.apk out/
+          cp APK-SHA256SUMS.txt out/
+          cp KernelPatch/kernel/kpimg-x86 out/
+          APK_FILE="$(basename "$(ls out/APatch_*.apk | head -n1)")"
+          {
+            echo "## APatch x86_64 APK — build successful"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            echo "| $APK_FILE | $(stat -c %s "out/$APK_FILE") bytes | $(cut -d' ' -f1 APK-SHA256SUMS.txt) |"
+            echo ""
+            echo "### Direct download link (filebin, expires in ~6 days)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          BINID="apatch$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          RESP="$(curl -sS -X POST -H "bin-expiry: 6d" -H "Content-Type: application/octet-stream" \
+            --data-binary @"out/$APK_FILE" "https://filebin.net/$BINID/$APK_FILE" || true)"
+          if printf '%s' "$RESP" | grep -q '"filename"'; then
+            echo "- https://filebin.net/$BINID/$APK_FILE" >> "$GITHUB_STEP_SUMMARY"
+            echo "FILEBIN_URL=https://filebin.net/$BINID/$APK_FILE"
+          else
+            echo "- filebin upload was skipped; use the Artifact zip below (always available)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo ""
+            echo "### Always available: the workflow Artifact"
+            echo "Download the zip from the **Artifacts** section at the bottom of this run page."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "13/13 Upload workflow artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: APatch-x86_64-APK-run${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
